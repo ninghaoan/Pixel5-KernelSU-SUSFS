@@ -1,0 +1,149 @@
+name: Build Pixel5 A14 SukiSU-Nova SUSFS (4.19)
+permissions:
+  contents: read
+  actions: read
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 8192
+          temp-reserve-mb: 2048
+          swap-size-mb: 8192
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Install Repo and deps
+        run: |
+          mkdir -p ./git-repo
+          curl https://storage.googleapis.com/git-repo-downloads/repo > ./git-repo/repo
+          chmod a+rx ./git-repo/repo
+          echo "REPO=$GITHUB_WORKSPACE/./git-repo/repo" >> $GITHUB_ENV
+          sudo apt update
+          sudo apt install -y build-essential flex bison libssl-dev libelf-dev libncurses5-dev gcc-aarch64-linux-gnu make ccache python2
+
+      - name: Clone AnyKernel3 and SUSFS patches
+        run: |
+          git clone https://github.com/WildPlusKernel/AnyKernel3.git -b android-4.19 AnyKernel3
+          git clone https://gitlab.com/simonpunk/susfs4ksu.git -b kernel-4.19 susfs4ksu
+          git clone https://github.com/Myviforme/kernel_patches.git kernel_patches
+          ls -la
+
+      - name: Locate ramdisk
+        id: locate_ramdisk
+        run: |
+          FOUND=$(find . -type f -name "ramdisk" | head -n 1)
+          if [ -z "$FOUND" ]; then echo "ramdisk not found"; exit 1; fi
+          echo "FOUND_PATH=$FOUND" >> $GITHUB_ENV
+          echo "found: $FOUND"
+
+      - name: Init and sync kernel source
+        run: |
+          CONFIG=redbull
+          echo "CONFIG=$CONFIG" >> $GITHUB_ENV
+          mkdir -p "$CONFIG"
+          cp -fv "$FOUND_PATH" "$CONFIG/"
+          cp -fv vendor_ramdisk "$CONFIG/"
+          cd "$CONFIG"
+          $REPO init -u https://android.googlesource.com/kernel/manifest -b android-msm-redbull-4.19-android14-qpr3 --repo-rev=v2.54 --depth=1
+          $REPO sync -c -j$(nproc --all) --no-tags --fail-fast
+          cd private/msm-google/
+          git checkout 7b0944645172 || true
+          cd ../../
+          cp -fv ramdisk prebuilts/boot-artifacts/ramdisks/ramdisk-aosp_arm64.img
+          cp -fv vendor_ramdisk prebuilts/boot-artifacts/ramdisks/vendor_ramdisk-barbet.img
+          cp -fv vendor_ramdisk prebuilts/boot-artifacts/ramdisks/vendor_ramdisk-redfin.img
+          cp -fv vendor_ramdisk prebuilts/boot-artifacts/ramdisks/vendor_ramdisk-bramble.img
+
+      - name: Integrate SukiSU Nova (GitHub source)
+        run: |
+          cd "$CONFIG/private/msm-google/"
+          git clone https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
+          cd KernelSU
+          NOVA_TAG=$(git describe --abbrev=0 --tags 2>/dev/null || echo "v3.0.0")
+          git checkout "$NOVA_TAG" || true
+          echo "SukiSU Nova tag: $NOVA_TAG"
+          cd ..
+          DRIVER_DIR=drivers
+          ln -sf "$(realpath --relative-to="$DRIVER_DIR" "$PWD/KernelSU/kernel")" "$DRIVER_DIR/kernelsu"
+          grep -q "kernelsu" "$DRIVER_DIR/Makefile" || printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> "$DRIVER_DIR/Makefile"
+          grep -q "source \"drivers/kernelsu/Kconfig\"" "$DRIVER_DIR/Kconfig" || sed -i "/endmenu/i\\source \"drivers/kernelsu/Kconfig\"" "$DRIVER_DIR/Kconfig"
+
+      - name: Apply SUSFS patches
+        run: |
+          cd "$CONFIG/private/msm-google/"
+          cp ../../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ./KernelSU/
+          cp ../../../susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.19.patch ./
+          cp ../../../susfs4ksu/kernel_patches/fs/* ./fs/
+          cp ../../../susfs4ksu/kernel_patches/include/linux/* ./include/linux/
+          (cd ./KernelSU && patch -p1 --fuzz=3 < 10_enable_susfs_for_ksu.patch) || echo "WARN: KSU patch partial"
+          patch -p1 --fuzz=3 < 50_add_susfs_in_kernel-4.19.patch || echo "WARN: susfs patch partial"
+          cp ../../../kernel_patches/ksu_hooks_4.19.patch ./ || true
+          [ -f ./ksu_hooks_4.19.patch ] && patch -p1 --fuzz=3 < ./ksu_hooks_4.19.patch || true
+
+      - name: Add SUSFS + Nova configs
+        run: |
+          cd "$CONFIG/private/msm-google/"
+          CFG=./arch/arm64/configs/redbull_defconfig
+          for c in \
+            CONFIG_KSU=y \
+            CONFIG_KPM=y \
+            CONFIG_KALLSYMS=y \
+            CONFIG_KALLSYMS_ALL=y \
+            CONFIG_OVERLAY_FS=y \
+            CONFIG_KSU_SUSFS=y \
+            CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y \
+            CONFIG_KSU_SUSFS_SUS_PATH=y \
+            CONFIG_KSU_SUSFS_SUS_MOUNT=y \
+            CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y \
+            CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y \
+            CONFIG_KSU_SUSFS_SUS_KSTAT=y \
+            CONFIG_KSU_SUSFS_SUS_OVERLAYFS=y \
+            CONFIG_KSU_SUSFS_TRY_UMOUNT=y \
+            CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y \
+            CONFIG_KSU_SUSFS_SPOOF_UNAME=y \
+            CONFIG_KSU_SUSFS_ENABLE_LOG=n \
+            CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y \
+            CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y \
+            CONFIG_TMPFS_XATTR=y; do echo "$c" >> $CFG; done
+
+      - name: Build kernel
+        run: |
+          cd "$CONFIG/private/msm-google/"
+          sed -i 's/check_defconfig//' ./build.config.common
+          sed -i 's/check_defconfig//' ./build.config.redbull
+          sed -i 's/check_defconfig && //' ./build.config.redbull.no-cfi
+          perl -pi -e 's{UTS_VERSION="\$\(echo \$UTS_VERSION \$CONFIG_FLAGS \$TIMESTAMP \| cut -b -\$UTS_LEN\)"}{UTS_VERSION="#1 SMP PREEMPT Sat Apr 20 04:20:00 UTC 2025"}' ./scripts/mkcompile_h
+          cd ../../
+          BUILD_AOSP_KERNEL=1 ./build_redbull.sh
+
+      - name: Collect artifacts
+        run: |
+          DIST="$CONFIG/out/android-msm-pixel-4.19/dist"
+          ls -lh "$DIST"
+          cp -fv "$DIST/Image.lz4" AnyKernel3/Image
+          cd AnyKernel3
+          ZIP_NAME="Pixel5-A14-SukiSU-Nova-SUSFS.zip"
+          zip -r9 "../$ZIP_NAME" ./* -x .git README.md *placeholder
+          cd ..
+          ls -lh *.zip
+
+      - name: Upload images
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixel5-nova-susfs
+          path: |
+            *.zip
+            redbull/out/android-msm-pixel-4.19/dist/boot.img
+            redbull/out/android-msm-pixel-4.19/dist/vendor_boot.img
+            redbull/out/android-msm-pixel-4.19/dist/dtbo.img
