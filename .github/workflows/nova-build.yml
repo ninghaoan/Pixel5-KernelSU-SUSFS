@@ -34,7 +34,7 @@ jobs:
 
       - name: Clone AnyKernel3 and SUSFS patches
         run: |
-          git clone https://github.com/WildPlusKernel/AnyKernel3.git -b android-4.19 AnyKernel3
+          git clone https://github.com/WildPlusKernel/AnyKernel3.git -b gki-2.0 AnyKernel3 || echo "WARN: AnyKernel3 optional"
           git clone https://gitlab.com/simonpunk/susfs4ksu.git -b kernel-4.19 susfs4ksu
           git clone https://github.com/Myviforme/kernel_patches.git kernel_patches
           ls -la
@@ -131,19 +131,23 @@ jobs:
         run: |
           DIST="$CONFIG/out/android-msm-pixel-4.19/dist"
           ls -lh "$DIST"
-          cp -fv "$DIST/Image.lz4" AnyKernel3/Image
-          cd AnyKernel3
-          ZIP_NAME="Pixel5-A14-SukiSU-Nova-SUSFS.zip"
-          zip -r9 "../$ZIP_NAME" ./* -x .git README.md *placeholder
-          cd ..
-          ls -lh *.zip
+          if [ -d AnyKernel3 ]; then
+            cp -fv "$DIST/Image.lz4" AnyKernel3/Image || true
+            cd AnyKernel3
+            ZIP_NAME="Pixel5-A14-SukiSU-Nova-SUSFS.zip"
+            zip -r9 "../$ZIP_NAME" ./* -x .git README.md *placeholder || true
+            cd ..
+          fi
+          ls -lh *.zip 2>/dev/null || echo "no zip (boot.img is the real deliverable)"
+          echo "=== required images ==="
+          ls -lh "$DIST/boot.img" "$DIST/vendor_boot.img" "$DIST/dtbo.img"
 
       - name: Upload images
         uses: actions/upload-artifact@v4
         with:
           name: pixel5-nova-susfs
+          if-no-files-found: error
           path: |
-            *.zip
             redbull/out/android-msm-pixel-4.19/dist/boot.img
             redbull/out/android-msm-pixel-4.19/dist/vendor_boot.img
             redbull/out/android-msm-pixel-4.19/dist/dtbo.img
